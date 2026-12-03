@@ -2,7 +2,6 @@ import logging
 from enum import Enum
 
 import requests
-from bs4 import BeautifulSoup
 
 from models import Districts, LanguageType, MovieType
 from models import Screening
@@ -71,68 +70,52 @@ class Locations(Enum):
     }
 
 
-VENUES = {"1": MovieType.unknown, "3": MovieType.m_VIP}
+# Cinema City moved its website to Wix (the old /tickets/* API is gone), but the ticketing
+# site still exposes the same presentations API that Lev uses, keyed by TheatreId.
+PRESENTATIONS_URL = "https://tickets.cinema-city.co.il/api/presentations?locationId={}&includeSynopsis=0"
+ORDER_URL = "https://tickets.cinema-city.co.il/order/{}"
 
-cached_english_names = {}
+# Live stage shows (plays, stand-up) are sold through the same system; animated movies are tagged
+# KIDSHOW, so only these exact category tokens mark a non-movie.
+SHOW_CATEGORIES = {"SHOW", "מופע/הצגה"}
 
 logger = logging.getLogger(__name__)
 
 
-def get_english_name(movie_name: str, s: requests.Session) -> str | None:
-    if movie_name in cached_english_names:
-        return cached_english_names[movie_name]
-    url = f"https://www.cinema-city.co.il/AutoComplete/SiteSearch?keywords={movie_name}"
-    info = s.get(url).json()[1]
-    url = f"https://www.cinema-city.co.il{info.get('Link')}"
-    try:
-        bs = BeautifulSoup(s.get(url).text, "html.parser")
-        raw_title = bs.find("h1", {"class": "title"}).text
-        title = None
-        if "/" in raw_title:
-            title = raw_title.split("/")[1]
-        cached_english_names[movie_name] = title
-        return title
-    except Exception as e:
-        logger.exception(f"Failed to get english name for {movie_name}", exc_info=e)
-        return None
+def find_type(presentation: dict) -> MovieType:
+    if "VIP" in (presentation.get("venueName") or "").upper():
+        return MovieType.m_VIP
+    return MovieType.unknown
 
 
-def get_date(location: Locations, date: str, s: requests.Session):
-    date = date.replace("-", "/")
-    url = f"https://www.cinema-city.co.il/tickets/GetDatesByTheater?theaterId={location.value['code']}"
-    res = s.get(url)
-    data = res.json()
-    new_date = [new_date for new_date in data if date in new_date]
-    if not new_date:
-        logger.error(f"NO DATE FOUND FOR {location.name}")
-        return None
-    return new_date[0]
+def find_dubbed(presentation: dict) -> LanguageType:
+    if presentation.get("dubbedLanguage") == 2:
+        return LanguageType.DUBBED
+    if presentation.get("subbedLanguage") == 2:
+        return LanguageType.SUBBED
+    return LanguageType.UNKNOWN
 
 
-def get_by_location(location: Locations, date: str, s: requests.Session) -> list[Screening]:
+def is_show(presentation: dict) -> bool:
+    categories = (presentation.get("featureCategoryName") or "").split(",")
+    return any(category.strip() in SHOW_CATEGORIES for category in categories)
+
+
+def get_by_location(location: Locations, date: str, format_date: str, s: requests.Session) -> list[Screening]:
     logger.info(f"STARTED CINEMA CITY {location.name}")
     screenings: list[Screening] = []
 
-    new_date = get_date(location, date, s)
-    if not new_date:
-        return []
-    for venue in VENUES:
-        url = f"https://www.cinema-city.co.il/tickets/Events?TheatreId={location.value['TheatreId']}&VenueTypeId={venue}&Date={new_date}"
-        res = s.get(url)
-        try:
-            for movie in res.json():
-                movie_name = movie.get("Name")
-                for show in movie.get("Dates"):
-                    time = show.get("Hour")
-                    link = f"https://tickets.cinema-city.co.il/order/{show.get('EventId')}"
-                    english_name = get_english_name(movie_name, s)
-                    screenings.append(
-                        Screening(date, "סינמה סיטי", location.value["name"], location.value['dis'], movie_name,
-                                  english_name, VENUES[venue], time, link, location.value['coords'],
-                                  LanguageType.UNKNOWN)
-                    )
-        except Exception as e:
-            logger.warning("error while getting movie info:", exc_info=e)
+    res = s.get(PRESENTATIONS_URL.format(location.value["TheatreId"]))
+    for presentation in res.json()["presentations"]:
+        if not presentation["dateTime"].startswith(date) or is_show(presentation):
+            continue
+        time = presentation["dateTime"].split(" ")[1]
+        screenings.append(
+            Screening(format_date, "סינמה סיטי", location.value["name"], location.value["dis"],
+                      presentation["featureName"], presentation.get("featureAdditionalName"),
+                      find_type(presentation), time, ORDER_URL.format(presentation["id"]),
+                      location.value["coords"], find_dubbed(presentation))
+        )
 
     logger.info(f"DONE CINEMA CITY {location.name}")
     return screenings
@@ -141,10 +124,14 @@ def get_by_location(location: Locations, date: str, s: requests.Session) -> list
 def get_screenings(year: str, month: str, day: str, s: requests.Session) -> list[Screening]:
     logger.info("STARTED CINEMA CITY")
     screenings: list[Screening] = []
-    date = "{}-{}-{}".format(day.zfill(2), month.zfill(2), year)
+    date = "{}-{}-{}".format(year, month.zfill(2), day.zfill(2))
+    format_date = "{}-{}-{}".format(day.zfill(2), month.zfill(2), year)
 
     with ProxifiedSession(s) as ps:
         for location in Locations:
-            screenings.extend(get_by_location(location, date, ps))
+            try:
+                screenings.extend(get_by_location(location, date, format_date, ps))
+            except Exception as e:
+                logger.exception(f"CINEMA CITY {location.name} failed", exc_info=e)
     logger.info("DONE CINEMA CITY")
     return screenings
